@@ -401,25 +401,29 @@ class AppareilsEtReglages(unittest.TestCase):
 
             config = Config.load(root / "config.json")
             device = config.add_device(identity["id"], "Sauvegarde", "disk")
-            config.add_pair("Docs", device.id, "C:\\Docs", "\\Sauvegarde\\Documents\\", Mode.PC_TO_DEVICE)
+            docs = str(root / "Docs")
+            autre = str(root / "Autre")
+            docs_factures = str(root / "Docs" / "Factures")
+            docs2 = str(root / "Docs2")
+            config.add_pair("Docs", device.id, docs, "\\Sauvegarde\\Documents\\", Mode.PC_TO_DEVICE)
             config.save()
             again = Config.load(root / "config.json")
             self.assertEqual(again.find_device("sauvegarde").id, identity["id"])
             self.assertEqual(again.pairs[0].device_path, "Sauvegarde/Documents")
             self.assertIs(again.pairs[0].mode, Mode.PC_TO_DEVICE)
             with self.assertRaises(ValueError):
-                again.add_pair("Doublon", device.id, "C:\\Autre", "Sauvegarde/Documents")
+                again.add_pair("Doublon", device.id, autre, "Sauvegarde/Documents")
             with self.assertRaises(ValueError):  # dossier du PC à l'intérieur d'une paire existante
-                again.add_pair("Imbriqué", device.id, "C:\\Docs\\Factures", "Factures")
+                again.add_pair("Imbriqué", device.id, docs_factures, "Factures")
             with self.assertRaises(ValueError):  # dossier de l'appareil à l'intérieur d'une paire existante
-                again.add_pair("Imbriqué", device.id, "C:\\Autre", "Sauvegarde/Documents/Factures")
+                again.add_pair("Imbriqué", device.id, autre, "Sauvegarde/Documents/Factures")
             # Le sens arrive parfois en texte (« both ») depuis l'interface : la paire doit rester enregistrable
-            voisin = again.add_pair("Voisin", device.id, "C:\\Docs2", "Sauvegarde/Documents2", "both")
+            voisin = again.add_pair("Voisin", device.id, docs2, "Sauvegarde/Documents2", "both")
             self.assertIs(voisin.mode, Mode.BOTH)
             again.save()
             # Réglages anciens avec une paire imbriquée : la plus intérieure est repérée
             outer = again.pairs[0]
-            inner = Pair("old", "Factures", device.id, "C:\\Docs\\Factures", "Factures")
+            inner = Pair("old", "Factures", device.id, docs_factures, "Factures")
             again.pairs.append(inner)
             self.assertIs(again.overlapping(inner), outer)
             self.assertIsNone(again.overlapping(outer))

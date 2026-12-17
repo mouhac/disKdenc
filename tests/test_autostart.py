@@ -46,7 +46,7 @@ class _FakeWinreg:
         del key.store[(key.path, name)]
 
 
-@unittest.skipUnless(autostart.SUPPORTED, "Windows uniquement")
+@unittest.skipUnless(autostart.IS_WINDOWS, "Windows uniquement")
 class LancementAutomatique(unittest.TestCase):
     def tearDown(self):
         import winreg
