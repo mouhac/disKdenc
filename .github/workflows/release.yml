@@ -100,7 +100,7 @@ jobs:
 
       - name: Compiler le backend Rust et lancer les tests
         run: |
-          export PYO3_PYTHON="$(realpath .venv/bin/python)"
+          export PYO3_PYTHON="$PWD/.venv/bin/python"
           cargo build --release --manifest-path rust/Cargo.toml -p diskdenc-py -p diskdenc-cli
           cp -f rust/target/release/lib_diskdenc_rust.so diskdenc/_diskdenc_rust.so
           cargo test --manifest-path rust/Cargo.toml -p diskdenc-core
@@ -108,7 +108,7 @@ jobs:
 
       - name: Construire le paquet Ubuntu (.deb)
         run: |
-          PYTHON="$(realpath .venv/bin/python)" bash packaging/linux/build-deb.sh
+          PYTHON="$PWD/.venv/bin/python" bash packaging/linux/build-deb.sh
 
       - name: Vérifier le paquet .deb
         run: |

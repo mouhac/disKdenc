@@ -46,7 +46,7 @@ Pour compiler le paquet `.deb` soi-même sur Ubuntu :
 sudo apt install dpkg-dev libegl1 libgl1 libxkbcommon0 libxkbcommon-x11-0 libdbus-1-3 libxcb-cursor0 libfontconfig1
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt pyinstaller
-PYTHON="$(realpath .venv/bin/python)" bash packaging/linux/build-deb.sh
+bash packaging/linux/build-deb.sh
 ```
 
 ## Lancer depuis les sources (Windows ou Linux)

@@ -6,7 +6,13 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 cd "$ROOT"
 
-PYTHON="${PYTHON:-python3}"
+if [[ -z "${PYTHON:-}" ]]; then
+    if [[ -x "$ROOT/.venv/bin/python" ]]; then
+        PYTHON="$ROOT/.venv/bin/python"
+    else
+        PYTHON="python3"
+    fi
+fi
 VERSION="$("$PYTHON" -c 'import diskdenc; print(diskdenc.__version__)')"
 ARCH="$(dpkg --print-architecture)"
 PKG_DIR="$ROOT/build/deb-stage"
