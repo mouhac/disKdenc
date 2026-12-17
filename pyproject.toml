@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "diskdenc"
+version = "0.5.0"
+description = "Synchronisation de dossiers entre ton PC, tes disques externes, cartes mémoire et clés USB (Windows & Linux Ubuntu)"
+readme = "README.md"
+license = { text = "MIT" }
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+ui = ["PySide6-Essentials>=6.8"]
+
+[project.scripts]
+diskdenc = "diskdenc.cli:main"
+
+[tool.setuptools]
+packages = ["diskdenc", "diskdenc.ui", "diskdenc.ui.pages"]

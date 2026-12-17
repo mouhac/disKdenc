@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+*.pyd
+*.so
+*.deb
+.venv/
+build/
+dist/
+*.egg-info/
+rust/target/

@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=disKdenc
+GenericName=Synchronisation de dossiers
+Comment=Synchronise tes dossiers entre ton PC, tes disques externes, cartes mémoire et clés USB
+Exec=/usr/bin/diskdenc %u
+Icon=diskdenc
+Terminal=false
+Categories=Utility;FileTools;System;
+Keywords=sync;synchronisation;disque;sauvegarde;backup;usb;carte;
+StartupNotify=true
+StartupWMClass=diskdenc

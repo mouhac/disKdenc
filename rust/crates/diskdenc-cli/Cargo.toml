@@ -1,0 +1,12 @@
+[package]
+name = "diskdenc-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "diskdenc"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+diskdenc-core = { path = "../diskdenc-core" }

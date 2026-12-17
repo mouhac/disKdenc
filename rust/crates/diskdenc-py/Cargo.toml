@@ -1,0 +1,13 @@
+[package]
+name = "diskdenc-py"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "_diskdenc_rust"
+crate-type = ["cdylib"]
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+diskdenc-core = { path = "../diskdenc-core" }
+pyo3 = { version = "0.23", features = ["extension-module", "abi3-py311", "generate-import-lib"] }
