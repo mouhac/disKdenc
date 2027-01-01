@@ -16,6 +16,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable
 
+from . import fsutil
+from ._rust import RUST
 from .fsutil import TMP_SUFFIX, conflict_name, join, long_path, move_file, move_to_trash, safe_copy
 from .models import Action, ActionKind, Choice, FileEntry, Plan, Side, path_key
 
@@ -228,7 +230,121 @@ def execute(
     check_space(plan, roots)
 
     report = ExecutionReport()
-    ops = _Ops(roots, stamp or datetime.now().strftime("%Y-%m-%d_%H%M%S"), verify, report, should_stop)
+    stamp_str = stamp or datetime.now().strftime("%Y-%m-%d_%H%M%S")
+    ops = _Ops(roots, stamp_str, verify, report, should_stop)
+
+    # Voie rapide parallèle en Rust (quand le moteur natif est actif et non mocké en test).
+    if RUST is not None and fsutil.file_hash is fsutil._native_file_hash:
+        dev_moves = [a for a in plan.actions if a.kind is ActionKind.MOVE_ON_DEVICE]
+        pc_moves = [a for a in plan.actions if a.kind is ActionKind.MOVE_ON_PC]
+        pre_steps = _order_moves(dev_moves, Side.DEVICE, ops) + _order_moves(pc_moves, Side.PC, ops)
+
+        copy_jobs: list[tuple[bool, str, bool, str, int | None, int | None, int, bool]] = []
+        post_steps: list[tuple[str, int, Callable[[], None]]] = []
+
+        for a in plan.actions:
+            if a.kind is ActionKind.COPY_TO_DEVICE:
+                exp = a.expected
+                copy_jobs.append((True, a.path, False, a.path,
+                                  exp.size if exp else None, exp.mtime_ns if exp else None, a.size, True))
+            elif a.kind is ActionKind.COPY_TO_PC:
+                exp = a.expected
+                copy_jobs.append((False, a.path, True, a.path,
+                                  exp.size if exp else None, exp.mtime_ns if exp else None, a.size, True))
+
+        for d in plan.decisions:
+            if d.choice is Choice.COPY_TO_DEVICE:
+                dst = d.dev.path if d.dev else d.pc.path
+                exp = d.dev
+                copy_jobs.append((True, d.pc.path, False, dst,
+                                  exp.size if exp else None, exp.mtime_ns if exp else None, d.pc.size, True))
+            elif d.choice is Choice.COPY_TO_PC:
+                dst = d.pc.path if d.pc else d.dev.path
+                exp = d.pc
+                copy_jobs.append((False, d.dev.path, True, dst,
+                                  exp.size if exp else None, exp.mtime_ns if exp else None, d.dev.size, True))
+            elif d.choice is Choice.DELETE_ON_PC:
+                post_steps.append((d.path, 0, lambda d=d: ops.trash(Side.PC, d.pc.path)))
+            elif d.choice is Choice.DELETE_ON_DEVICE:
+                post_steps.append((d.path, 0, lambda d=d: ops.trash(Side.DEVICE, d.dev.path)))
+            elif d.choice is Choice.KEEP_BOTH:
+                post_steps.append((d.path, d.pc.size + d.dev.size,
+                                   lambda d=d: ops.keep_both(d.pc.path, d.dev.path)))
+
+        total = sum(j[6] for j in copy_jobs) + sum(sz for _, sz, _ in post_steps)
+        done = 0
+
+        # 1) Déplacements ordonnés (rapides, libèrent les chemins)
+        for path, _sz, run in pre_steps:
+            if should_stop is not None and should_stop():
+                report.cancelled = True
+                break
+            if progress is not None:
+                progress(done, total, path)
+            try:
+                run()
+            except OSError as exc:
+                report.errors.append((path, _explain(exc)))
+                if not all(os.path.isdir(long_path(root)) for root in roots.values()):
+                    report.aborted = True
+                    break
+
+        # 2) Toutes les copies indépendantes exécutées en parallèle en Rust (hors GIL)
+        if copy_jobs and not report.cancelled and not report.aborted:
+            c_dev, c_pc, c_trash, c_bytes, c_errs, c_cancel, c_abort = RUST.copy_batch_parallel(
+                copy_jobs,
+                str(roots[Side.PC]),
+                str(roots[Side.DEVICE]),
+                verify,
+                stamp_str,
+                done,
+                total,
+                progress,
+                should_stop,
+            )
+            report.copied_to_device += c_dev
+            report.copied_to_pc += c_pc
+            report.trashed += c_trash
+            report.bytes_copied += c_bytes
+            report.errors.extend(c_errs)
+            report.cancelled = report.cancelled or c_cancel
+            report.aborted = report.aborted or c_abort
+            done += sum(j[6] for j in copy_jobs)
+
+        # 3) Corbeilles et KEEP_BOTH
+        if not report.cancelled and not report.aborted:
+            for path, size, run in post_steps:
+                if should_stop is not None and should_stop():
+                    report.cancelled = True
+                    break
+                in_step = 0
+                if progress is not None:
+                    progress(min(done, total), total, path)
+
+                    def on_chunk(delta: int, _path: str = path, _done: int = done) -> None:
+                        nonlocal in_step
+                        in_step += delta
+                        progress(min(_done + in_step, total), total, _path)
+
+                    ops.on_chunk = on_chunk
+                else:
+                    ops.on_chunk = None
+                try:
+                    run()
+                except InterruptedError:
+                    report.cancelled = True
+                    break
+                except OSError as exc:
+                    report.errors.append((path, _explain(exc)))
+                    if not all(os.path.isdir(long_path(root)) for root in roots.values()):
+                        report.aborted = True
+                        break
+                done += size
+
+        if progress is not None:
+            progress(min(done, total), total, None)
+        return report
+
     steps = _steps(plan, ops)
     total = sum(size for _, size, _ in steps)
     done = 0

@@ -1,15 +1,19 @@
 //! Exécution sécurisée d'un plan validé : déplacements ordonnés, copies atomiques + BLAKE3 + fsync, corbeille.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::Instant;
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{DiskdencError, Result};
 use crate::fsutil::{
     conflict_name, free_space, join_rel, long_path, move_file, move_to_trash, mtime_ns_of,
-    now_stamp, safe_copy, TMP_SUFFIX,
+    now_stamp, safe_copy, safe_copy_precreated, TMP_SUFFIX,
 };
 use crate::models::{path_key, Action, ActionKind, Choice, FileEntry, Plan, Side};
 
@@ -499,4 +503,236 @@ pub fn execute(
         cb(done, total, None);
     }
     Ok(report)
+}
+
+/// Tâche de copie indépendante pour le moteur parallèle par lots.
+#[derive(Debug, Clone)]
+pub struct CopyJob {
+    pub src_side: Side,
+    pub src_rel: String,
+    pub dst_side: Side,
+    pub dst_rel: String,
+    pub expected: Option<FileEntry>,
+    pub size: u64,
+    pub check: bool,
+}
+
+const SMALL_FILE_THRESHOLD: u64 = 4 * 1024 * 1024; // 4 Mo
+
+/// Exécute un lot de copies indépendantes en parallèle (6 threads sur petits fichiers, 2 sur gros fichiers),
+/// avec pré-création unique des dossiers parents, tampons réutilisés par thread, contrôle de plan périmé,
+/// corbeille automatique et progression/pause synchronisées sans contention GIL.
+pub fn execute_copies_parallel<P, S>(
+    jobs: &[CopyJob],
+    pc_root: &Path,
+    dev_root: &Path,
+    verify: bool,
+    stamp: &str,
+    base_done: u64,
+    grand_total: u64,
+    progress: Option<P>,
+    should_stop: Option<S>,
+) -> ExecutionReport
+where
+    P: Fn(u64, u64, Option<&str>) + Sync,
+    S: Fn() -> bool + Sync,
+{
+    let mut report = ExecutionReport::default();
+    if jobs.is_empty() {
+        return report;
+    }
+
+    // 1) Pré-création unique de tous les dossiers parents de destination (supprime des milliers de syscalls)
+    let mut parents: HashSet<PathBuf> = HashSet::new();
+    for job in jobs {
+        let dst_root = match job.dst_side {
+            Side::Pc => pc_root,
+            Side::Device => dev_root,
+        };
+        let dst = join_rel(dst_root, &job.dst_rel);
+        if let Some(parent) = dst.parent() {
+            parents.insert(parent.to_path_buf());
+        }
+    }
+    for parent in parents {
+        let _ = fs::create_dir_all(parent);
+    }
+
+    let start = Instant::now();
+    const NEVER: u64 = u64::MAX;
+    let last_poll_ms = AtomicU64::new(NEVER);
+    let last_prog_ms = AtomicU64::new(NEVER);
+    let throttle_ms: u64 = if jobs.len() <= 2 { 0 } else { 40 };
+    let stop_lock = Mutex::new(());
+    let prog_lock = Mutex::new(());
+
+    let done_bytes = AtomicU64::new(base_done);
+    let copied_to_device = AtomicU64::new(0);
+    let copied_to_pc = AtomicU64::new(0);
+    let trashed = AtomicU64::new(0);
+    let bytes_copied = AtomicU64::new(0);
+    let cancelled = AtomicBool::new(false);
+    let aborted = AtomicBool::new(false);
+    let errors: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+
+    let poll_stop = || -> bool {
+        if cancelled.load(Ordering::Relaxed) || aborted.load(Ordering::Relaxed) {
+            return true;
+        }
+        let Some(ref stop_fn) = should_stop else {
+            return false;
+        };
+        let now_ms = start.elapsed().as_millis() as u64;
+        let prev = last_poll_ms.load(Ordering::Relaxed);
+        if prev != NEVER && throttle_ms > 0 && now_ms.saturating_sub(prev) < throttle_ms {
+            return false;
+        }
+        // Verrou partagé : si l'utilisateur clique Pause, tous les threads se figent ensemble.
+        let _guard = stop_lock.lock().unwrap();
+        if cancelled.load(Ordering::Relaxed) || aborted.load(Ordering::Relaxed) {
+            return true;
+        }
+        let prev2 = last_poll_ms.load(Ordering::Relaxed);
+        let now2 = start.elapsed().as_millis() as u64;
+        if prev2 != NEVER && throttle_ms > 0 && now2.saturating_sub(prev2) < throttle_ms {
+            return false;
+        }
+        let stop_now = stop_fn();
+        last_poll_ms.store(start.elapsed().as_millis() as u64, Ordering::Relaxed);
+        if stop_now {
+            cancelled.store(true, Ordering::Relaxed);
+            return true;
+        }
+        false
+    };
+
+    let emit_progress = |path: &str| {
+        let Some(ref prog_fn) = progress else {
+            return;
+        };
+        let now_ms = start.elapsed().as_millis() as u64;
+        let prev = last_prog_ms.load(Ordering::Relaxed);
+        if prev != NEVER && throttle_ms > 0 && now_ms.saturating_sub(prev) < throttle_ms {
+            return;
+        }
+        if let Ok(_guard) = prog_lock.try_lock() {
+            last_prog_ms.store(now_ms, Ordering::Relaxed);
+            let cur = done_bytes.load(Ordering::Relaxed).min(grand_total);
+            prog_fn(cur, grand_total, Some(path));
+        }
+    };
+
+    let run_one = |job: &CopyJob| {
+        if poll_stop() {
+            return;
+        }
+        emit_progress(&job.dst_rel);
+
+        let src_root = match job.src_side {
+            Side::Pc => pc_root,
+            Side::Device => dev_root,
+        };
+        let dst_root = match job.dst_side {
+            Side::Pc => pc_root,
+            Side::Device => dev_root,
+        };
+        let src_path = join_rel(src_root, &job.src_rel);
+        let dst_path = join_rel(dst_root, &job.dst_rel);
+
+        if job.check {
+            if let Err(err) = ensure_unchanged(dst_root, &job.dst_rel, job.expected.as_ref()) {
+                errors
+                    .lock()
+                    .unwrap()
+                    .push((job.dst_rel.clone(), explain_error(&err)));
+                return;
+            }
+        }
+
+        let mut trashed_here = false;
+        let mut before = || -> Result<()> {
+            move_to_trash(dst_root, &job.dst_rel, stamp)?;
+            trashed_here = true;
+            Ok(())
+        };
+        let mut accounted: u64 = 0;
+        let mut on_chunk = |delta: u64| {
+            accounted += delta;
+            done_bytes.fetch_add(delta, Ordering::Relaxed);
+            emit_progress(&job.dst_rel);
+        };
+
+        let res = safe_copy_precreated(
+            &src_path,
+            &dst_path,
+            verify,
+            Some(&mut before),
+            Some(&mut on_chunk),
+            Some(&poll_stop),
+        );
+        if trashed_here {
+            trashed.fetch_add(1, Ordering::Relaxed);
+        }
+
+        match res {
+            Ok(size) => {
+                if job.size > accounted {
+                    done_bytes.fetch_add(job.size - accounted, Ordering::Relaxed);
+                }
+                bytes_copied.fetch_add(size, Ordering::Relaxed);
+                match job.dst_side {
+                    Side::Device => copied_to_device.fetch_add(1, Ordering::Relaxed),
+                    Side::Pc => copied_to_pc.fetch_add(1, Ordering::Relaxed),
+                };
+            }
+            Err(DiskdencError::Interrupted) => {
+                cancelled.store(true, Ordering::Relaxed);
+            }
+            Err(err) => {
+                errors
+                    .lock()
+                    .unwrap()
+                    .push((job.dst_rel.clone(), explain_error(&err)));
+                if !long_path(pc_root).is_dir() || !long_path(dev_root).is_dir() {
+                    aborted.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+    };
+
+    let (small, large): (Vec<&CopyJob>, Vec<&CopyJob>) =
+        jobs.iter().partition(|j| j.size < SMALL_FILE_THRESHOLD);
+
+    // Petits fichiers (< 4 Mo) : 6 threads parallèles (sature la latence création/renommage/contrôleur)
+    if !small.is_empty() && !cancelled.load(Ordering::Relaxed) && !aborted.load(Ordering::Relaxed) {
+        let small_threads = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(4, 8))
+            .unwrap_or(6);
+        if let Ok(pool) = rayon::ThreadPoolBuilder::new()
+            .num_threads(small_threads)
+            .build()
+        {
+            pool.install(|| small.par_iter().for_each(|job| run_one(job)));
+        } else {
+            small.par_iter().for_each(|job| run_one(job));
+        }
+    }
+
+    // Gros fichiers (>= 4 Mo) : 2 flux parallèles (sature le débit séquentiel SSD/SD sans fragmentation)
+    if !large.is_empty() && !cancelled.load(Ordering::Relaxed) && !aborted.load(Ordering::Relaxed) {
+        if let Ok(pool) = rayon::ThreadPoolBuilder::new().num_threads(2).build() {
+            pool.install(|| large.par_iter().for_each(|job| run_one(job)));
+        } else {
+            large.iter().for_each(|job| run_one(job));
+        }
+    }
+
+    report.copied_to_device = copied_to_device.load(Ordering::Relaxed);
+    report.copied_to_pc = copied_to_pc.load(Ordering::Relaxed);
+    report.trashed = trashed.load(Ordering::Relaxed);
+    report.bytes_copied = bytes_copied.load(Ordering::Relaxed);
+    report.cancelled = cancelled.load(Ordering::Relaxed);
+    report.aborted = aborted.load(Ordering::Relaxed);
+    report.errors = errors.into_inner().unwrap();
+    report
 }

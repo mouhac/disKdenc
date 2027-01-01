@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "diskdenc"
-version = "0.5.0"
+version = "0.5.1"
 description = "Synchronisation de dossiers entre ton PC, tes disques externes, cartes mémoire et clés USB (Windows & Linux Ubuntu)"
 readme = "README.md"
 license = { text = "MIT" }

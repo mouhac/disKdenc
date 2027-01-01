@@ -26,6 +26,22 @@ DEFAULT_IGNORES = (
     "node_modules",               # dossiers techniques recréés automatiquement par les logiciels
     "__pycache__",
     ".venv",
+    "build",                      # dossiers de compilation / cache (Flutter, Android, Rust, Web…)
+    "target",
+    "dist",
+    ".gradle",
+    ".dart_tool",
+    ".next",
+    ".nuxt",
+    ".svelte-kit",
+    ".cache",
+    ".turbo",
+    ".parcel-cache",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".expo",
+    ".angular",
 )
 
 _REPARSE_POINT = 0x400  # jonctions et liens Windows (ex. « Mes documents\Ma musique »)

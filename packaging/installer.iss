@@ -2,7 +2,7 @@
 ; Fabrication : "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" packaging\installer.iss
 ; À lancer après PyInstaller (il emballe le dossier dist\disKdenc).
 
-#define AppVersion "0.5.0"
+#define AppVersion "0.5.1"
 
 [Setup]
 AppId={{8E0B6C3A-5D2F-4E7A-9C1B-3F6D2A9E7B41}

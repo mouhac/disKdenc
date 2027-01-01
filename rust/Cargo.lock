@@ -235,7 +235,7 @@ checksum = "a31eee39dddec8330830986fcd7625edb5a24ec90ea038215273bbc3adb08ac6"
 
 [[package]]
 name = "diskdenc-cli"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "clap",
  "diskdenc-core",
@@ -243,7 +243,7 @@ dependencies = [
 
 [[package]]
 name = "diskdenc-core"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "blake3",
  "chrono",
@@ -262,7 +262,7 @@ dependencies = [
 
 [[package]]
 name = "diskdenc-py"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "chrono",
  "diskdenc-core",

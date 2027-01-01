@@ -18,11 +18,11 @@ from .common import device_ref, drive_text, mode_label_for
 from .controller import Controller
 from .widgets import button, label
 
-MODES = [Mode.BOTH, Mode.PC_TO_DEVICE, Mode.DEVICE_TO_PC]
+MODES = [Mode.PC_TO_DEVICE, Mode.BOTH, Mode.DEVICE_TO_PC]
 MODE_TEXTS = {
-    Mode.BOTH: "Dans les deux sens (recommandé)",
-    Mode.PC_TO_DEVICE: "Du PC vers le support seulement (sauvegarde)",
-    Mode.DEVICE_TO_PC: "Du support vers le PC seulement (import de photos…)",
+    Mode.PC_TO_DEVICE: "Du PC vers le support seulement (sauvegarde, par défaut)",
+    Mode.BOTH: "Dans les deux sens",
+    Mode.DEVICE_TO_PC: "Du support vers le PC seulement (restauration, import…)",
 }
 
 _LINUX_SYSTEM_PATHS = {"/", "/boot", "/boot/efi", "/etc", "/home", "/root", "/usr", "/var", "/opt", "/tmp"}

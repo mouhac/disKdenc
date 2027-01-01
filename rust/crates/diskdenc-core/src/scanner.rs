@@ -5,6 +5,7 @@ use std::fs;
 use std::path::Path;
 
 use glob_match::glob_match;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{DiskdencError, Result};
@@ -25,6 +26,22 @@ pub const DEFAULT_IGNORES: &[&str] = &[
     "node_modules",
     "__pycache__",
     ".venv",
+    "build",
+    "target",
+    "dist",
+    ".gradle",
+    ".dart_tool",
+    ".next",
+    ".nuxt",
+    ".svelte-kit",
+    ".cache",
+    ".turbo",
+    ".parcel-cache",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".expo",
+    ".angular",
 ];
 
 pub const INTERNAL_IGNORES: &[&str] = &[".diskdenc", "*.diskdenc-tmp"];
@@ -85,6 +102,88 @@ pub struct ScanResult {
     pub unreadable: Vec<String>,
 }
 
+struct DirBatch {
+    files: Vec<(String, FileEntry)>,
+    subdirs: Vec<String>,
+    unreadable: Vec<String>,
+    root_perm_err: bool,
+}
+
+fn scan_one_dir(
+    root: &Path,
+    base: &Path,
+    rel_dir: &str,
+    rules: &IgnoreRules,
+    excluded: &HashSet<String>,
+) -> DirBatch {
+    let mut batch = DirBatch {
+        files: Vec::new(),
+        subdirs: Vec::new(),
+        unreadable: Vec::new(),
+        root_perm_err: false,
+    };
+    let abs_dir = if rel_dir.is_empty() {
+        base.to_path_buf()
+    } else {
+        join_rel(root, rel_dir)
+    };
+    let entries = match fs::read_dir(&abs_dir) {
+        Ok(rd) => rd,
+        Err(_) => {
+            if rel_dir.is_empty() {
+                batch.root_perm_err = true;
+            } else {
+                batch.unreadable.push(rel_dir.to_string());
+            }
+            return batch;
+        }
+    };
+
+    for entry_res in entries {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let rel = if rel_dir.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel_dir}/{name}")
+        };
+        if rules.matches(&name, Some(&rel)) {
+            continue;
+        }
+        let key = path_key(&rel);
+        if excluded.contains(&key) {
+            continue;
+        }
+        let meta = match fs::symlink_metadata(entry.path()) {
+            Ok(m) => m,
+            Err(_) => {
+                batch.unreadable.push(rel);
+                continue;
+            }
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    continue;
+                }
+            }
+            batch.subdirs.push(rel);
+        } else if meta.is_file() {
+            batch
+                .files
+                .push((key, FileEntry::new(rel, meta.len(), mtime_ns_of(&meta))));
+        }
+    }
+    batch
+}
+
 pub fn scan<S: AsRef<str>, E: AsRef<str>>(
     root: &Path,
     ignore: &[S],
@@ -109,88 +208,45 @@ pub fn scan<S: AsRef<str>, E: AsRef<str>>(
     }
 
     let mut result = ScanResult::default();
-    let mut stack = vec![String::new()];
-    let mut checked = 0usize;
+    let mut frontier = vec![String::new()];
+    let mut last_reported = 0usize;
 
-    while let Some(rel_dir) = stack.pop() {
+    while !frontier.is_empty() {
         if let Some(stop) = should_stop {
             if stop() {
                 return Err(DiskdencError::Interrupted);
             }
         }
-        let abs_dir = if rel_dir.is_empty() {
-            base.clone()
+        let batches: Vec<DirBatch> = if frontier.len() > 1 {
+            frontier
+                .par_iter()
+                .map(|rel_dir| scan_one_dir(root, &base, rel_dir, &rules, &excluded))
+                .collect()
         } else {
-            join_rel(root, &rel_dir)
-        };
-        let entries = match fs::read_dir(&abs_dir) {
-            Ok(rd) => rd,
-            Err(_) => {
-                if rel_dir.is_empty() {
-                    return Err(DiskdencError::Io(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        format!("Impossible de lire le dossier : {}", root.display()),
-                    )));
-                }
-                result.unreadable.push(rel_dir);
-                continue;
-            }
+            vec![scan_one_dir(root, &base, &frontier[0], &rules, &excluded)]
         };
 
-        for entry_res in entries {
-            checked += 1;
-            if checked % 256 == 0 {
-                if let Some(stop) = should_stop {
-                    if stop() {
-                        return Err(DiskdencError::Interrupted);
-                    }
-                }
+        let mut next_frontier = Vec::new();
+        for batch in batches {
+            if batch.root_perm_err {
+                return Err(DiskdencError::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    format!("Impossible de lire le dossier : {}", root.display()),
+                )));
             }
-            let Ok(entry) = entry_res else {
-                continue;
-            };
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let rel = if rel_dir.is_empty() {
-                name.clone()
-            } else {
-                format!("{rel_dir}/{name}")
-            };
-            if rules.matches(&name, Some(&rel)) {
-                continue;
-            }
-            let key = path_key(&rel);
-            if excluded.contains(&key) {
-                continue;
-            }
-            let meta = match fs::symlink_metadata(entry.path()) {
-                Ok(m) => m,
-                Err(_) => {
-                    result.unreadable.push(rel);
-                    continue;
-                }
-            };
-            if meta.file_type().is_symlink() {
-                continue;
-            }
-            if meta.is_dir() {
-                #[cfg(windows)]
-                {
-                    use std::os::windows::fs::MetadataExt;
-                    if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-                        continue;
-                    }
-                }
-                stack.push(rel);
-            } else if meta.is_file() {
-                let entry_val = FileEntry::new(rel, meta.len(), mtime_ns_of(&meta));
-                result.files.insert(key, entry_val);
-                if result.files.len() % 2000 == 0 {
-                    if let Some(cb) = progress.as_deref_mut() {
-                        cb(result.files.len());
-                    }
-                }
+            result.unreadable.extend(batch.unreadable);
+            next_frontier.extend(batch.subdirs);
+            for (k, entry) in batch.files {
+                result.files.insert(k, entry);
             }
         }
+        if result.files.len() / 2000 > last_reported / 2000 {
+            last_reported = result.files.len();
+            if let Some(cb) = progress.as_deref_mut() {
+                cb(last_reported);
+            }
+        }
+        frontier = next_frontier;
     }
 
     Ok(result)

@@ -141,18 +141,24 @@ impl Config {
             let _ = fs::copy(path, path.with_extension("corrompu.json"));
             return Self::empty(path.to_path_buf());
         };
-        if !parsed
+        let has_v2 = parsed
             .settings
             .get("ignore_v2")
             .and_then(|v| v.as_bool())
-            .unwrap_or(false)
-        {
+            .unwrap_or(false);
+        let has_v3 = parsed
+            .settings
+            .get("ignore_v3")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if !has_v2 || !has_v3 {
             for &item in DEFAULT_IGNORES {
                 if !parsed.ignore.iter().any(|x| x == item) {
                     parsed.ignore.push(item.to_string());
                 }
             }
             parsed.settings.insert("ignore_v2".to_string(), Value::Bool(true));
+            parsed.settings.insert("ignore_v3".to_string(), Value::Bool(true));
         }
         Self {
             path: path.to_path_buf(),

@@ -33,7 +33,7 @@ class DevicePage(ScrollPage):
         self.rel = ""                             # dossier exploré, relatif à la racine
         self.targets: dict[str, str | None] = {}  # dossier du support -> dossier du PC choisi
         self.checked: set[str] = set()
-        self.selected_mode: Mode = Mode.BOTH
+        self.selected_mode: Mode = Mode.PC_TO_DEVICE
         self._creating = False  # évite qu'un double-clic crée deux fois les mêmes paires
         self._create_btn = None
 
@@ -199,7 +199,7 @@ class DevicePage(ScrollPage):
         pic.setPixmap(icons.pixmap("folder", theme.ORANGE, 20))
         lay.addWidget(pic, 0, Qt.AlignVCenter)
         name = ElidedLabel(s.device_folder, "h3")
-        name.setFixedWidth(180)
+        name.setFixedWidth(200)
         lay.addWidget(name, 0, Qt.AlignVCenter)
         arrow = QLabel()
         arrow.setPixmap(icons.pixmap("swap", theme.BLUE, 18, 2.0))

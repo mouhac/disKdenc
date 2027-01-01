@@ -7,6 +7,8 @@ use pyo3::exceptions::{PyFileExistsError, PyFileNotFoundError, PyInterruptedErro
 use pyo3::prelude::*;
 
 use diskdenc_core::error::DiskdencError;
+use diskdenc_core::executor::{execute_copies_parallel, CopyJob};
+use diskdenc_core::models::{FileEntry, Side};
 use diskdenc_core::{device, eject, fsutil, matcher, scanner, VERSION};
 
 fn to_py_err(err: DiskdencError) -> PyErr {
@@ -32,7 +34,7 @@ fn backend_info() -> String {
     } else {
         "natif"
     };
-    format!("Rust (diskdenc-core {VERSION} · BLAKE3 + {platform})")
+    format!("Rust (diskdenc-core {VERSION} · BLAKE3 parallèle + {platform})")
 }
 
 /// Hash BLAKE3 natif (libère le GIL).
@@ -274,12 +276,96 @@ fn eject_native(py: Python<'_>, root: &str) -> Option<String> {
     py.allow_threads(|| eject::eject(&r))
 }
 
+/// Exécute tout un lot de copies en parallèle dans Rust (zéro boucle Python, 6 threads sur petits fichiers, 2 sur gros).
+/// `jobs` : list[(src_is_pc: bool, src_rel: str, dst_is_pc: bool, dst_rel: str,
+///               expected_size: Optional[int], expected_mtime_ns: Optional[int], size: int, check: bool)]
+/// Renvoie `(copied_to_device, copied_to_pc, trashed, bytes_copied, errors, cancelled, aborted)`.
+#[pyfunction]
+#[pyo3(signature = (jobs, pc_root, dev_root, verify, stamp, base_done, grand_total, progress=None, should_stop=None))]
+#[allow(clippy::too_many_arguments)]
+fn copy_batch_parallel(
+    py: Python<'_>,
+    jobs: Vec<(bool, String, bool, String, Option<u64>, Option<i64>, u64, bool)>,
+    pc_root: &str,
+    dev_root: &str,
+    verify: bool,
+    stamp: &str,
+    base_done: u64,
+    grand_total: u64,
+    progress: Option<Py<PyAny>>,
+    should_stop: Option<Py<PyAny>>,
+) -> (u64, u64, u64, u64, Vec<(String, String)>, bool, bool) {
+    let rust_jobs: Vec<CopyJob> = jobs
+        .into_iter()
+        .map(|(src_pc, src_rel, dst_pc, dst_rel, exp_sz, exp_mt, size, check)| {
+            let expected = match (exp_sz, exp_mt) {
+                (Some(sz), Some(mt)) => Some(FileEntry::new(dst_rel.clone(), sz, mt)),
+                _ => None,
+            };
+            CopyJob {
+                src_side: if src_pc { Side::Pc } else { Side::Device },
+                src_rel,
+                dst_side: if dst_pc { Side::Pc } else { Side::Device },
+                dst_rel,
+                expected,
+                size,
+                check,
+            }
+        })
+        .collect();
+
+    let pc_p = PathBuf::from(pc_root);
+    let dev_p = PathBuf::from(dev_root);
+    let stamp_s = stamp.to_string();
+
+    let report = py.allow_threads(move || {
+        let prog_opt = progress.map(|cb| {
+            move |done: u64, total: u64, current: Option<&str>| {
+                Python::with_gil(|py| {
+                    let _ = cb.call1(py, (done, total, current));
+                });
+            }
+        });
+        let stop_opt = should_stop.map(|cb| {
+            move || -> bool {
+                Python::with_gil(|py| {
+                    cb.call0(py)
+                        .and_then(|v| v.is_truthy(py))
+                        .unwrap_or(false)
+                })
+            }
+        });
+        execute_copies_parallel(
+            &rust_jobs,
+            &pc_p,
+            &dev_p,
+            verify,
+            &stamp_s,
+            base_done,
+            grand_total,
+            prog_opt,
+            stop_opt,
+        )
+    });
+
+    (
+        report.copied_to_device,
+        report.copied_to_pc,
+        report.trashed,
+        report.bytes_copied,
+        report.errors,
+        report.cancelled,
+        report.aborted,
+    )
+}
+
 #[pymodule]
 fn _diskdenc_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(backend_info, m)?)?;
     m.add_function(wrap_pyfunction!(file_hash_blake3, m)?)?;
     m.add_function(wrap_pyfunction!(scan_dir, m)?)?;
     m.add_function(wrap_pyfunction!(safe_copy_file, m)?)?;
+    m.add_function(wrap_pyfunction!(copy_batch_parallel, m)?)?;
     m.add_function(wrap_pyfunction!(trash_usage_dir, m)?)?;
     m.add_function(wrap_pyfunction!(empty_trash_dir, m)?)?;
     m.add_function(wrap_pyfunction!(purge_trash_dir, m)?)?;

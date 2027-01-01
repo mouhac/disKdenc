@@ -105,9 +105,10 @@ class Config:
             settings = {}
         config = cls(path, devices, pairs, ignore, settings)
         # Ajoute une seule fois les nouvelles règles par défaut aux réglages existants.
-        if not config.settings.get("ignore_v2"):
+        if not config.settings.get("ignore_v2") or not config.settings.get("ignore_v3"):
             config.ignore += [p for p in DEFAULT_IGNORES if p not in config.ignore]
             config.settings["ignore_v2"] = True
+            config.settings["ignore_v3"] = True
         return config
 
     @property

@@ -1,7 +1,7 @@
 """Petits éléments d'interface réutilisés par tous les écrans."""
 from __future__ import annotations
 
-from PySide6.QtCore import QPoint, QRect, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QEvent, QPoint, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import (QFrame, QHBoxLayout, QLabel, QLayout, QPushButton, QScrollArea,
                                QSizePolicy, QVBoxLayout, QWidget)
@@ -111,12 +111,27 @@ class ElidedLabel(QLabel):
         self.setToolTip(text)
         self._elide()
 
+    def setFixedWidth(self, w: int) -> None:
+        super().setFixedWidth(w)
+        # Empêche QHBoxLayout d'allouer 0 px à un ElidedLabel à largeur fixe.
+        self.setSizePolicy(QSizePolicy.Fixed, self.sizePolicy().verticalPolicy())
+        self._elide()
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        self._elide()
+
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        if event.type() in (QEvent.FontChange, QEvent.StyleChange, QEvent.Polish):
+            self._elide()
+
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
         self._elide()
 
     def _elide(self) -> None:
-        width = max(self.width(), 80)
+        width = max(self.width(), self.minimumWidth(), 80)
         super().setText(self.fontMetrics().elidedText(self._full, Qt.ElideMiddle, width))
 
     def sizeHint(self) -> QSize:

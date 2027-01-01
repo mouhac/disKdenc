@@ -1,6 +1,7 @@
 //! Opérations fichiers sécurisées : chemins longs Windows (\\?\), copie atomique + BLAKE3 + fsync, corbeille.
 
-use std::fs::{self, File, FileTimes};
+use std::cell::RefCell;
+use std::fs::{self, File, FileTimes, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -12,7 +13,40 @@ use crate::error::{DiskdencError, Result};
 pub const APP_DIR: &str = ".diskdenc";
 pub const TRASH_DIR: &str = "corbeille";
 pub const TMP_SUFFIX: &str = ".diskdenc-tmp";
-pub const DEFAULT_CHUNK_SIZE: usize = 1024 * 1024; // 1 Mo
+pub const DEFAULT_CHUNK_SIZE: usize = 4 * 1024 * 1024; // 4 Mo (débit séquentiel optimal sur SSD/SD/USB 3)
+pub const FSYNC_THRESHOLD: u64 = 16 * 1024 * 1024; // fsync uniquement sur gros fichiers (>= 16 Mo)
+
+thread_local! {
+    /// Tampon I/O réutilisé par thread : évite d'allouer/zéroter plusieurs Mo sur chaque petit fichier.
+    static IO_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
+
+fn with_io_buf<R>(desired: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+    IO_BUF.with(|cell| {
+        let mut buf = cell.borrow_mut();
+        let cap = desired.clamp(64 * 1024, DEFAULT_CHUNK_SIZE);
+        if buf.len() < cap {
+            buf.resize(cap, 0);
+        }
+        f(&mut buf[..cap])
+    })
+}
+
+fn open_sequential_read(path: &Path, size_hint: u64) -> std::io::Result<File> {
+    #[cfg(windows)]
+    {
+        if size_hint >= 1024 * 1024 {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
+            return OpenOptions::new()
+                .read(true)
+                .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
+                .open(path);
+        }
+    }
+    let _ = size_hint;
+    OpenOptions::new().read(true).open(path)
+}
 
 /// Préfixe `\\?\` sous Windows pour prendre en charge les chemins > 260 caractères.
 pub fn long_path(path: &Path) -> PathBuf {
@@ -109,18 +143,22 @@ pub fn clear_readonly(path: &Path) {
     }
 }
 
-/// Hash BLAKE3 haute vitesse (SIMD) d'un fichier.
+/// Hash BLAKE3 haute vitesse (SIMD) d'un fichier avec tampon réutilisé par thread.
 pub fn file_hash(path: &Path) -> Result<blake3::Hash> {
-    let mut file = File::open(path)?;
+    let size_hint = fs::metadata(path).map(|m| m.len()).unwrap_or(DEFAULT_CHUNK_SIZE as u64);
+    let mut file = open_sequential_read(path, size_hint)?;
     let mut hasher = blake3::Hasher::new();
-    let mut buf = vec![0u8; DEFAULT_CHUNK_SIZE];
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
+    let chunk = (size_hint as usize).clamp(64 * 1024, DEFAULT_CHUNK_SIZE);
+    with_io_buf(chunk, |buf| -> Result<()> {
+        loop {
+            let n = file.read(buf)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
         }
-        hasher.update(&buf[..n]);
-    }
+        Ok(())
+    })?;
     Ok(hasher.finalize())
 }
 
@@ -136,11 +174,36 @@ pub fn mtime_ns_of(meta: &fs::Metadata) -> i64 {
     }
 }
 
-/// Copie atomique streamée avec hash BLAKE3 à la volée, `fsync`, progression par bloc et arrêt en cours de fichier.
+/// Copie atomique streamée avec hash BLAKE3 à la volée, tampon réutilisé, `fsync` intelligent,
+/// progression par bloc et arrêt en cours de fichier.
 pub fn safe_copy(
     src: &Path,
     dst: &Path,
     verify: bool,
+    before_replace: Option<&mut dyn FnMut() -> Result<()>>,
+    on_chunk: Option<&mut dyn FnMut(u64)>,
+    should_stop: Option<&dyn Fn() -> bool>,
+) -> Result<u64> {
+    safe_copy_inner(src, dst, verify, true, before_replace, on_chunk, should_stop)
+}
+
+/// Variante haute performance quand le dossier parent a déjà été pré-créé en lot.
+pub fn safe_copy_precreated(
+    src: &Path,
+    dst: &Path,
+    verify: bool,
+    before_replace: Option<&mut dyn FnMut() -> Result<()>>,
+    on_chunk: Option<&mut dyn FnMut(u64)>,
+    should_stop: Option<&dyn Fn() -> bool>,
+) -> Result<u64> {
+    safe_copy_inner(src, dst, verify, false, before_replace, on_chunk, should_stop)
+}
+
+fn safe_copy_inner(
+    src: &Path,
+    dst: &Path,
+    verify: bool,
+    ensure_parent: bool,
     before_replace: Option<&mut dyn FnMut() -> Result<()>>,
     mut on_chunk: Option<&mut dyn FnMut(u64)>,
     should_stop: Option<&dyn Fn() -> bool>,
@@ -148,20 +211,19 @@ pub fn safe_copy(
     let parent = dst.parent().ok_or_else(|| {
         DiskdencError::Validation(format!("Chemin de destination sans parent : {}", dst.display()))
     })?;
-    fs::create_dir_all(parent)?;
+    if ensure_parent {
+        fs::create_dir_all(parent)?;
+    }
 
     let file_name = dst
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "fichier".to_string());
     let tmp = parent.join(format!(".{file_name}{TMP_SUFFIX}"));
-    if tmp.exists() {
-        clear_readonly(&tmp);
-        let _ = fs::remove_file(&tmp);
-    }
 
     let copy_result: Result<u64> = (|| {
-        let src_meta = fs::metadata(src)?;
+        let mut fsrc = open_sequential_read(src, DEFAULT_CHUNK_SIZE as u64)?;
+        let src_meta = fsrc.metadata()?;
         let expected_size = src_meta.len();
         let mut times = FileTimes::new();
         if let Ok(m) = src_meta.modified() {
@@ -171,38 +233,58 @@ pub fn safe_copy(
             times = times.set_accessed(a);
         }
 
-        let mut fsrc = File::open(src)?;
-        let mut fdst = File::create(&tmp)?;
-        let mut hasher = if verify { Some(blake3::Hasher::new()) } else { None };
-        let mut buf = vec![0u8; DEFAULT_CHUNK_SIZE];
-        let mut written: u64 = 0;
+        let mut fdst = match File::create(&tmp) {
+            Ok(f) => f,
+            Err(_) => {
+                // Fichier temporaire résiduel (éventuellement lecture seule) ou dossier absent
+                let _ = fs::create_dir_all(parent);
+                clear_readonly(&tmp);
+                let _ = fs::remove_file(&tmp);
+                File::create(&tmp)?
+            }
+        };
 
-        loop {
-            if let Some(stop) = should_stop {
-                if stop() {
-                    return Err(DiskdencError::Interrupted);
+        let mut hasher = if verify { Some(blake3::Hasher::new()) } else { None };
+        let mut written: u64 = 0;
+        let chunk = if expected_size >= FSYNC_THRESHOLD {
+            DEFAULT_CHUNK_SIZE // 4 Mo sur gros fichiers (>= 16 Mo)
+        } else {
+            (expected_size as usize).clamp(64 * 1024, 1024 * 1024)
+        };
+
+        with_io_buf(chunk, |buf| -> Result<()> {
+            loop {
+                if let Some(stop) = should_stop {
+                    if stop() {
+                        return Err(DiskdencError::Interrupted);
+                    }
+                }
+                let n = fsrc.read(buf)?;
+                if n == 0 {
+                    break;
+                }
+                fdst.write_all(&buf[..n])?;
+                if let Some(h) = hasher.as_mut() {
+                    h.update(&buf[..n]);
+                }
+                written += n as u64;
+                if let Some(cb) = on_chunk.as_deref_mut() {
+                    cb(n as u64);
                 }
             }
-            let n = fsrc.read(&mut buf)?;
-            if n == 0 {
-                break;
-            }
-            fdst.write_all(&buf[..n])?;
-            if let Some(h) = hasher.as_mut() {
-                h.update(&buf[..n]);
-            }
-            written += n as u64;
-            if let Some(cb) = on_chunk.as_deref_mut() {
-                cb(n as u64);
-            }
-        }
-        fdst.flush()?;
-        let _ = fdst.sync_all();
-        let _ = fdst.set_times(times);
-        drop(fdst);
+            Ok(())
+        })?;
 
-        let final_src_size = fs::metadata(src)?.len();
-        let tmp_size = fs::metadata(&tmp)?.len();
+        fdst.flush()?;
+        if expected_size >= FSYNC_THRESHOLD {
+            let _ = fdst.sync_all();
+        }
+        let _ = fdst.set_times(times);
+        let tmp_size = fdst.metadata().map(|m| m.len()).unwrap_or(written);
+        drop(fdst);
+        let final_src_size = fsrc.metadata().map(|m| m.len()).unwrap_or(expected_size);
+        drop(fsrc);
+
         if written != final_src_size || tmp_size != final_src_size || final_src_size != expected_size {
             return Err(DiskdencError::Io(std::io::Error::new(
                 std::io::ErrorKind::Other,
